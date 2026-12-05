@@ -1,0 +1,84 @@
+# Place ce fichier dans .github/workflows/horaires.yml de ton dépôt, et gtfs_prep.py à la racine du dépôt.
+# Chaque lundi (et à la demande : onglet Actions > Horaires > Run workflow), il :
+#   1. cherche le dernier GTFS officiel suisse (opentransportdata.swiss, via opendata.swiss),
+#      en essayant d'abord le jeu de l'année suivante, puis celui de l'année en cours ;
+#   2. construit horaires.bin pour le prochain mercredi ;
+#   3. le publie dans la release « horaires ».
+# Lien stable pour le téléphone (dépôt public) :
+#   https://github.com/<utilisateur>/<dépôt>/releases/download/horaires/horaires.bin
+name: Horaires
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Trouver le dernier GTFS officiel
+        env:
+          # facultatif : variable de dépôt GTFS_URL pour forcer une adresse précise
+          GTFS_URL: ${{ vars.GTFS_URL }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, sys, urllib.request
+          urls = [os.environ["GTFS_URL"]] if os.environ.get("GTFS_URL") else []
+          y = datetime.date.today().year
+          for year in (y + 1, y):
+              api = f"https://ckan.opendata.swiss/api/3/action/package_show?id=fahrplan-{year}-gtfs2020"
+              try:
+                  with urllib.request.urlopen(api, timeout=60) as r:
+                      resources = json.load(r)["result"]["resources"]
+              except Exception as e:
+                  print(f"jeu {year} indisponible : {e}")
+                  continue
+              found = []
+              for res in resources:
+                  for key in ("download_url", "url"):
+                      u = res.get(key) or ""
+                      m = re.search(r"gtfs_fp\d{4}_(\d{8})\.zip$", u.lower())
+                      if m:
+                          found.append((m.group(1), u))
+                          break
+              found.sort(reverse=True)
+              print(f"jeu {year} : {len(found)} fichiers, le plus récent : {found[0] if found else '-'}")
+              urls += [u for _, u in found[:1]]
+          if not urls:
+              sys.exit("Aucun fichier GTFS trouvé (définir la variable de dépôt GTFS_URL).")
+          open("urls.txt", "w").write("\n".join(urls) + "\n")
+          PY
+
+      - name: Construire horaires.bin
+        run: |
+          day="$(date -d 'next wednesday' +%F)"
+          ok=0
+          while read -r url <&3; do
+            echo "→ $url"
+            curl -L --fail --retry 3 -o gtfs.zip "$url" || continue
+            if python3 gtfs_prep.py "$day" horaires.bin gtfs.zip; then
+              ok=1
+              echo "DAY=$day" >> "$GITHUB_ENV"
+              echo "SRC=$url" >> "$GITHUB_ENV"
+              break
+            fi
+          done 3< urls.txt
+          [ "$ok" = 1 ] || { echo "Aucun GTFS valable pour le $day"; exit 1; }
+          ls -lh horaires.bin
+
+      - name: Publier dans la release « horaires »
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete horaires --yes --cleanup-tag || true
+          gh release create horaires horaires.bin \
+            --title "Horaires du $DAY" \
+            --notes "Jour de référence : $DAY. Source : $SRC"
