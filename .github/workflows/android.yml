@@ -37,17 +37,18 @@ jobs:
       - name: Installer buildozer
         run: pip install --upgrade buildozer "cython<3" virtualenv
 
-      - name: SDK Android (celui de GitHub, évite build-tools 38 rc1 cassé)
+      - name: Première passe (télécharge le SDK, échec attendu sur build-tools)
+        run: buildozer -v android debug || true
+
+      - name: Installer des build-tools stables dans le SDK de buildozer
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/build-tools" || true
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-33" "build-tools;33.0.2" || true
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          ls "$SDK" || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+          ls "$SDK/build-tools"
 
       - name: Compiler l'APK
-        env:
-          ANDROIDSDK: ${{ env.ANDROID_HOME }}
-          ANDROIDAPI: "33"
         run: buildozer -v android debug
 
       - uses: actions/upload-artifact@v4
