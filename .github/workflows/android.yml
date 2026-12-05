@@ -1,0 +1,55 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [main.py, server.py, index.html, buildozer.spec, .github/workflows/android.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git zip unzip openjdk-17-jdk autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+
+      - name: Cache buildozer
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-${{ hashFiles('buildozer.spec') }}
+
+      - name: Installer buildozer
+        run: pip install --upgrade buildozer "cython<3" virtualenv
+
+      - name: Compiler l'APK
+        run: buildozer -v android debug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mobisochrone-apk
+          path: bin/*.apk
+
+      - name: Publier dans la release « apk » (lien stable)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp bin/*.apk Mobisochrone.apk
+          gh release delete apk --yes --cleanup-tag || true
+          gh release create apk Mobisochrone.apk --title "Mobisochrone APK" \
+            --notes "APK de test (signé debug). Installer en autorisant les sources inconnues."
