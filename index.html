@@ -94,6 +94,9 @@ let origin = null, originMarker = null, layer = L.layerGroup().addTo(map);
 let pickMode = true, stops = [], meta = null;
 const iso = L.canvas({ pane: "iso", padding: 0.5 });   // rendu rapide ; le panneau entier est translucide
 const groups = COLORS.map(() => L.featureGroup().addTo(layer));   // une couche par couleur
+map.createPane("dots").style.zIndex = 460;                       // arrêts atteints : au-dessus des zones
+const dotsR = L.canvas({ pane: "dots", padding: 0.5 });
+const dots = L.layerGroup().addTo(map);
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
@@ -169,6 +172,17 @@ function addArea(item) {
   }
 }
 
+function bandOf(m) {
+  const t = (m - meta.min) / (meta.max - meta.min);
+  return Math.min(3, Math.max(0, Math.floor(t * 4)));
+}
+
+// Petit point coloré sur chaque arrêt atteint en véhicule (trains puis bus), avant le tracé du dernier kilomètre
+function addDot(s) {
+  L.circleMarker([s.lat, s.lon], { renderer: dotsR, interactive: false, radius: 3, weight: 1, color: "#222",
+                                   fillColor: COLORS[bandOf(s.total)], fillOpacity: 1 }).addTo(dots);
+}
+
 function addCircles(item) {
   for (const c of item.c) {
     L.circle([c[0], c[1]], { renderer: iso, interactive: false, radius: c[2], stroke: false,
@@ -224,6 +238,7 @@ $("go").onclick = async () => {
   $("status").textContent = "Démarrage…";
   $("go").disabled = true;
   groups.forEach(g => g.clearLayers());
+  dots.clearLayers();
   stops = []; meta = null;
   map.closePopup();
   pickMode = false;
@@ -232,7 +247,7 @@ $("go").onclick = async () => {
   try {
     const sj = await (await fetch("/api/start?" + p)).json();
     if (sj.error) throw new Error(sj.error);
-    let since = 0, fails = 0, done = false, areas = 0, failed = 0;
+    let since = 0, fails = 0, done = false, areas = 0, failed = 0, notice = null;
     const bounds = [];
     while (!done) {
       await new Promise(res => setTimeout(res, 1200));
@@ -246,10 +261,15 @@ $("go").onclick = async () => {
         continue;
       }
       if (j.state === "error") throw new Error(j.error);
-      if (j.meta && !meta) { meta = j.meta; legend(meta.min, meta.max); }
+      if (j.meta) { if (!meta) legend(j.meta.min, j.meta.max); meta = j.meta; }
       if (meta && j.items.length) {
         for (const it of j.items) {
-          if (it.k === "stops") { for (const s of it.stops) { stops.push(s); bounds.push([s.lat, s.lon]); } }
+          if (it.k === "stops") {
+            for (const s of it.stops) {
+              stops.push(s); bounds.push([s.lat, s.lon]);
+              if (s.phase >= 2) addDot(s);
+            }
+          }
           else if (it.k === "circles") { addCircles(it); areas++; }
           else { addArea(it); areas++; }
         }
@@ -260,11 +280,15 @@ $("go").onclick = async () => {
       $("status").textContent = (j.stage || "Calcul…") + " · " + stops.length + " arrêts" +
         (j.failed ? " · " + j.failed + " zones simplifiées" : "");
       failed = j.failed || 0;
+      notice = j.notice || notice;
     }
-    $("status").textContent = stops.length + " arrêts atteints (gare de départ : " + meta.origin_station + ", " +
-      Math.round(meta.access_min) + " min, horaires du " + meta.day + "). Touchez une zone pour voir le trajet." +
-      (failed ? " ⚠ " + failed + " zones en disques simples (service de routes indisponible)." : "");
-    if (bounds.length) map.fitBounds(L.latLngBounds(bounds).pad(0.2));
+    const rides = stops.filter(s => s.phase >= 2).length;
+    $("status").textContent = notice ? notice :
+      rides + " arrêts atteints (première gare de la zone : " + meta.origin_station + ", " +
+      Math.round(meta.access_min) + " min à pied, horaires du " + meta.day + "). Touchez une zone pour voir le trajet." +
+      (failed ? " ⚠ " + failed + " requêtes de routes échouées (zones en disques simples ou temps de marche estimés)." : "");
+    if (bounds.length > 1) map.fitBounds(L.latLngBounds(bounds).pad(0.2));
+    else if (bounds.length === 1) map.setView(bounds[0], 15);
   } catch (e) {
     $("status").textContent = "Erreur : " + e.message;
   } finally {

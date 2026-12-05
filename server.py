@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Carte d'accessibilité en transports publics - prototype.
+"""Carte d'accessibilité en transports publics - prototype (horaires officiels GTFS).
 
 Lancer :  python3 server.py   puis ouvrir http://localhost:8000
-Aucune dépendance (bibliothèque standard uniquement).
+Prérequis : le fichier horaires.bin (créé par gtfs_prep.py) dans le même dossier.
+Bibliothèque standard uniquement.
 
-Principe (par étapes, affichage en direct, du plus proche au plus lointain) :
-  1. zone à pied autour du point de départ
-  2. gare de départ (temps d'accès déduit) puis trains : arrêts atteints avec leur heure d'arrivée
-  3. bus depuis les arrêts verts (dont la gare de départ), puis jaunes, orange, rouges
-  4. zones à pied autour de chaque arrêt atteint (dernier kilomètre)
-  En cas de doublon, le temps le plus court est toujours conservé.
-
-Données :
-  - horaires : https://transport.opendata.ch  (tableaux de départs avec liste des arrêts desservis)
-  - zones à pied / vélo / voiture en suivant les routes : serveur public Valhalla (OpenStreetMap),
-    avec repli sur de simples disques si Valhalla ne répond pas.
+Modules de ce fichier :
+  Timetable   charge horaires.bin, index spatial des arrêts
+  scan()      Connection Scan : arrivée la plus tôt à chaque arrêt + trajet détaillé
+  zones       zones à pied (Valhalla, suivant les routes) ou disques de repli
+  compute()   moteur : départs -> balayage -> tri -> contours par bande -> zones, vert d'abord
+  Handler     API /api/start et /api/status (flux progressif)
 """
+import bisect
 import itertools
 import json
 import math
+import os
+import pickle
 import queue
 import threading
 import time
@@ -27,7 +26,7 @@ import urllib.request
 import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,10 +36,14 @@ try:
 except Exception:  # noqa: BLE001
     TZ = None
 
-API = "https://transport.opendata.ch/v1"
 VALHALLA = "https://valhalla1.openstreetmap.de"
 HERE = Path(__file__).parent
 PORT = 8000
+TT_PATH = Path(os.environ.get("HORAIRES", HERE / "horaires.bin"))
+# Les horaires sont téléchargés automatiquement depuis la release GitHub (mise à jour chaque lundi)
+RELEASE_URL = os.environ.get("HORAIRES_URL",
+                             "https://github.com/humbp/mobisochrone/releases/download/horaires/horaires.bin")
+MAX_AGE_DAYS = 7        # au-delà, on retélécharge en arrière-plan (l'ancien fichier reste utilisable)
 
 # --- Échelles (minutes) par mode : à ajuster librement -------------------
 MODES = {
@@ -49,308 +52,363 @@ MODES = {
     "national":      {"min": 0,  "max": 360},
     "international": {"min": 90, "max": 720},
 }
-# Étendue du calcul par mode (nombre d'arrêts développés = nombre d'appels réseau)
-PLAN = {
-    "regional":      {"train_waves": 2, "train_cap": 15, "bus": True,  "bus_cap": 30},
-    "interregional": {"train_waves": 3, "train_cap": 20, "bus": True,  "bus_cap": 20},
-    "national":      {"train_waves": 3, "train_cap": 25, "bus": False, "bus_cap": 0},
-    "international": {"train_waves": 3, "train_cap": 25, "bus": False, "bus_cap": 0},
-}
-# Dernier kilomètre : vitesse (km/h) pour le repli, coût Valhalla, durée max d'un contour (min)
+# Dernier kilomètre : vitesse (km/h), coût Valhalla, durée max d'un contour (min)
 LASTMILE = {
     "walk":      {"speed": 4,  "costing": "pedestrian", "cap": 60},
     "publibike": {"speed": 14, "costing": "bicycle",    "cap": 120},
     "mobility":  {"speed": 30, "costing": "auto",       "cap": 120},
 }
-ROUTED_BANDS = 2                 # bandes 0-1 (vert, jaune) : zones suivant les routes ; au-delà : disques simples
-TRANSFER_MIN = 3                 # correspondance minimale
-GROUP_SIZE = 10                  # arrêts regroupés dans une même requête Valhalla
-BUS_CATS = {"B", "BUS", "NB", "NFB", "T", "NFT", "TRAM", "FUN", "GB", "SL"}
-BAND_NAMES = ["verts", "jaunes", "orange", "rouges"]
-
-_cache = {}
-
-
-def _cached(key, fn, retries=2):
-    if key in _cache and time.time() - _cache[key][0] < 1800:
-        return _cache[key][1]
-    last = None
-    for i in range(retries + 1):
-        try:
-            data = fn()
-            _cache[key] = (time.time(), data)
-            return data
-        except Exception as e:  # noqa: BLE001
-            last = e
-            # limite de débit du service (HTTP 429) : on attend plus longtemps avant de réessayer
-            time.sleep((2.5 if "429" in str(e) else 0.5) * (i + 1))
-    raise last
-
-
-def http_json(path, params):
-    url = f"{API}/{path}?{urllib.parse.urlencode(params, doseq=True)}"
-
-    def go():
-        with urllib.request.urlopen(url, timeout=20) as r:
-            return json.load(r)
-    return _cached(url, go)
-
-
-def valhalla(path, body):
-    key = "V" + path + json.dumps(body, sort_keys=True)
-
-    def go():
-        req = urllib.request.Request(
-            VALHALLA + path, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json", "User-Agent": "carte-accessibilite-proto"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return json.load(r)
-    return _cached(key, go, retries=0)
-
-
-def haversine_km(a, b, c, d):
-    p = math.pi / 180
-    h = (math.sin((c - a) * p / 2) ** 2
-         + math.cos(a * p) * math.cos(c * p) * math.sin((d - b) * p / 2) ** 2)
-    return 12742 * math.asin(math.sqrt(h))
-
-
-def safe(fn, *a):
-    try:
-        return fn(*a)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def parse_dt(s):
-    if not s:
-        return None
-    try:
-        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z")
-    except ValueError:
-        return None
+DETOUR = 1.3            # distance réelle / distance à vol d'oiseau
+XFER = 120              # correspondance minimale après un trajet (s)
+FOOT_BUF = 60           # marge après une correspondance à pied (s)
+ROUTED_BANDS = 2        # bandes 0-1 (vert, jaune) : zones suivant les routes ; au-delà : disques
+GROUP_SIZE = 15         # arrêts regroupés dans une même requête Valhalla
+DOM_RADIUS_M = 200      # un arrêt à moins de 200 m d'un arrêt atteint plus tôt est ignoré
+INF = 1 << 60
 
 
 def now_local():
-    return datetime.now(TZ) if TZ else datetime.now().astimezone()
+    return datetime.now(TZ) if TZ else datetime.now()
 
 
-def quantize(m, full=None):
-    """Arrondit une durée de marche pour regrouper les requêtes (pas de 10 min).
-    La limite choisie par l'utilisateur (`full`) est gardée telle quelle."""
-    if full is not None and m >= full - 0.01:
-        return max(1, int(full))
-    m = int(m)
-    if m >= 10:
-        return m // 10 * 10
-    return 5 if m >= 5 else max(1, m)
+def hhmm(sec):
+    m = int(sec) // 60 % 1440
+    return f"{m // 60:02d}:{m % 60:02d}"
 
 
-# --- Données horaires ------------------------------------------------------
-def nearest_stations(lat, lon):
-    data = http_json("locations", {"x": lat, "y": lon, "type": "station"})
-    out = []
-    for s in data.get("stations", []):
-        c = s.get("coordinate") or {}
-        if s.get("id") and c.get("x") is not None:
-            out.append({"id": s["id"], "name": s["name"], "lat": c["x"], "lon": c["y"],
-                        "icon": (s.get("icon") or "").lower()})
-    return out
+def dist_km(la1, lo1, la2, lo2):
+    dy = (la2 - la1) * 110.57
+    dx = (lo2 - lo1) * 111.32 * math.cos(math.radians((la1 + la2) / 2))
+    return math.hypot(dx, dy)
 
 
-def is_train(s):
-    """Gare ferroviaire ? (icône du service ; à défaut, nom sans virgule : « Bern » = gare, « Bern, Bahnhof » = bus)"""
-    return s["icon"] == "train" or (not s["icon"] and "," not in s["name"])
+# =============================================================================
+# Valhalla (zones à pied / vélo / voiture en suivant les routes)
+# =============================================================================
+_cache = {}
 
 
-def find_train_stations(lat, lon, near):
-    found = {s["id"]: s for s in near if is_train(s)}
-    if not found:
-        # centre-ville dense : les 10 arrêts les plus proches sont tous des bus -> grille de recherche élargie (~4,5 km)
-        dlat, dlon = 1.5 / 111.0, 1.5 / (111.0 * math.cos(math.radians(lat)))
-        pts = [(lat + i * dlat, lon + j * dlon) for i in range(-3, 4) for j in range(-3, 4)
-               if (i or j) and math.hypot(i, j) <= 3.2]
-        with ThreadPoolExecutor(6) as ex:
-            for res in ex.map(lambda p: safe(nearest_stations, *p), pts):
-                for s in res or []:
-                    if is_train(s):
-                        found[s["id"]] = s
-    return sorted(found.values(), key=lambda s: haversine_km(lat, lon, s["lat"], s["lon"]))
+def valhalla(path, body):
+    key = path + json.dumps(body, sort_keys=True)
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    req = urllib.request.Request(
+        VALHALLA + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "carte-accessibilite-proto"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.load(r)
+    _cache[key] = (time.time(), data)
+    return data
 
 
-def board(stop_id, when, kind, limit):
-    wl = when.astimezone(TZ) if TZ else when
-    params = [("station", stop_id), ("limit", limit), ("datetime", wl.strftime("%Y-%m-%d %H:%M"))]
-    for t in (("train",) if kind == "train" else ("bus", "tram")):
-        params.append(("transportations[]", t))
-    return http_json("stationboard", params).get("stationboard", [])
-
-
-def board_window(stop_id, when, kind, window_min, limit, max_calls=3):
-    """Départs sur au moins `window_min` minutes (sinon, à un arrêt très fréquenté, les lignes
-    à faible cadence comme les S-Bahn à la demi-heure passent à côté)."""
-    out, cur = [], when
-    for _ in range(max_calls):
-        data = board(stop_id, cur, kind, limit)
-        out += data
-        if len(data) < limit:
-            break
-        deps = [parse_dt((e.get("stop") or {}).get("departure")) for e in data]
-        deps = [d for d in deps if d]
-        if not deps or max(deps) >= when + timedelta(minutes=window_min):
-            break
-        cur = max(max(deps), cur + timedelta(minutes=1))
-    return out
-
-
-def reach_from(stop, t0, kind, max_min, limit):
-    """Arrêts atteignables depuis `stop` par train ou bus (une requête = tous les arrêts desservis)."""
-    extra = 0 if stop.get("seed") else TRANSFER_MIN
-    when = t0 + timedelta(minutes=stop["t"] + extra)
-    out = {}
-    for e in board_window(stop["id"], when, kind, 45 if stop.get("seed") else 30, limit):
-        cat = (e.get("category") or "").upper()
-        if (kind == "bus") != (cat in BUS_CATS):
-            continue
-        dep_s = (e.get("stop") or {}).get("departure")
-        dep = parse_dt(dep_s)
-        pl = e.get("passList") or []
-        if not dep or not pl:
-            continue
-        start = 0
-        for i, p in enumerate(pl):
-            if (p.get("station") or {}).get("id") == stop["id"]:
-                start = i + 1
-                break
-        num = str(e.get("number") or "").strip()
-        if kind == "bus":
-            line = ("Tram " if cat in ("T", "NFT", "TRAM") else "Bus ") + num
-        else:
-            line = (cat + " " + num).strip()
-        for p in pl[start:]:
-            st = p.get("station") or {}
-            arr = parse_dt(p.get("arrival"))
-            c = st.get("coordinate") or {}
-            if not arr or arr <= dep or st.get("id") is None or c.get("x") is None:
-                continue
-            mins = (arr - t0).total_seconds() / 60
-            if mins > max_min:
-                break
-            sid = st["id"]
-            if sid in out and out[sid]["t"] <= mins:
-                continue
-            out[sid] = {"id": sid, "name": st.get("name") or sid, "lat": c["x"], "lon": c["y"], "t": mins,
-                        "leg": {"type": "ride", "kind": kind, "line": line.strip(), "dir": e.get("to"),
-                                "from": stop["name"], "to": st.get("name") or sid,
-                                "dep": dep_s[11:16], "arr": p["arrival"][11:16]}}
-    return out
-
-
-def relax(settled, out, parent_id, mode):
-    """Garde pour chaque arrêt le trajet le plus court."""
-    changed = []
-    for sid, c in out.items():
-        cur = settled.get(sid)
-        if cur is None or c["t"] < cur["t"] - 0.5:
-            settled[sid] = {"id": sid, "name": c["name"], "lat": c["lat"], "lon": c["lon"], "t": c["t"],
-                            "mode": mode, "parent": parent_id, "leg": c["leg"]}
-            changed.append(sid)
-    return changed
-
-
-def path_of(settled, sid):
-    legs, seen = [], set()
-    while sid and sid != "origin" and sid not in seen and len(legs) < 12:
-        seen.add(sid)
-        s = settled[sid]
-        if s.get("leg"):
-            legs.append(s["leg"])
-        sid = s.get("parent")
-    return legs[::-1]
-
-
-# --- Zones à pied / vélo / voiture ----------------------------------------
 def access_minutes(lat, lon, slat, slon, lm):
-    """Temps du point de départ jusqu'à la gare de départ, en suivant les routes."""
+    """Temps du point de départ jusqu'à la gare, en suivant les routes (repli : distance × détour)."""
     cfg = LASTMILE[lm]
     try:
         r = valhalla("/route", {"locations": [{"lat": lat, "lon": lon}, {"lat": slat, "lon": slon}],
                                 "costing": cfg["costing"]})
         return r["trip"]["summary"]["time"] / 60.0
     except Exception:  # noqa: BLE001
-        return haversine_km(lat, lon, slat, slon) * 1.3 / cfg["speed"] * 60
+        return dist_km(lat, lon, slat, slon) * DETOUR / cfg["speed"] * 60
 
 
-def circle_geom(lat, lon, r_km, steps=20):
-    dlat = r_km / 111.0
-    dlon = r_km / (111.0 * math.cos(math.radians(lat)))
-    ring = [[lon + dlon * math.cos(2 * math.pi * i / steps), lat + dlat * math.sin(2 * math.pi * i / steps)]
-            for i in range(steps)]
-    ring.append(ring[0])
-    return {"type": "Polygon", "coordinates": [ring]}
-
-
-def reach_group(locs, minutes, lm):
-    """Surface atteignable depuis le plus proche de plusieurs points, en `minutes` (une seule requête)."""
+def zones_routed(locs, cmap, lm):
+    """Surfaces atteignables depuis les points `locs`, un contour par durée de `cmap` ({minutes: bande})."""
     cfg = LASTMILE[lm]
     body = {"locations": [{"lat": a, "lon": b} for a, b in locs], "costing": cfg["costing"],
-            "contours": [{"time": minutes}], "polygons": True, "denoise": 0.7, "generalize": 300}
+            "contours": [{"time": w} for w in sorted(cmap)],
+            "polygons": True, "denoise": 0.7, "generalize": 300}
     if cfg["costing"] == "pedestrian":
         body["costing_options"] = {"pedestrian": {"walking_speed": cfg["speed"]}}
+    r = valhalla("/isochrone", body)
+    out = []
+    for f in r.get("features", []):
+        try:
+            w = int(round(float((f.get("properties") or {})["contour"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        band, geom = cmap.get(w), f.get("geometry")
+        if band is not None and geom:
+            out.append((band, geom))
+    if not out:
+        raise RuntimeError("réponse Valhalla vide")
+    return out
+
+
+def circles_for(locs, cmap, lm):
+    spd = LASTMILE[lm]["speed"]
+    return [[la, lo, round(w / 60 * spd / DETOUR * 1000), band] for la, lo in locs for w, band in cmap.items()]
+
+
+# =============================================================================
+# Horaires
+# =============================================================================
+class Timetable:
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            d = pickle.load(f)
+        self.day = d["day"]
+        self.names, self.lat, self.lon, self.rail = d["names"], d["lat"], d["lon"], d["rail"]
+        self.routes, self.heads = d["routes"], d["heads"]
+        self.trip_route, self.trip_head = d["trip_route"], d["trip_head"]
+        c = d["conn"]
+        self.dep, self.arr, self.frm, self.to, self.trip, self.flags = (
+            c["dep"], c["arr"], c["frm"], c["to"], c["trip"], c["flags"])
+        self.foot_start, self.foot_to, self.foot_sec = d["foot_start"], d["foot_to"], d["foot_sec"]
+        self.n = len(self.names)
+        self.grid = {}
+        for v in range(self.n):
+            self.grid.setdefault((math.floor(self.lat[v] / 0.01), math.floor(self.lon[v] / 0.01)), []).append(v)
+
+    def nearby(self, lat, lon, r_km, rail_only=False):
+        """Arrêts à moins de r_km, du plus proche au plus lointain : [(nœud, distance km)]."""
+        cl = max(math.cos(math.radians(lat)), 0.2)
+        ny, nx = int(r_km / 1.1057) + 1, int(r_km / (1.1132 * cl)) + 1
+        ci, cj = math.floor(lat / 0.01), math.floor(lon / 0.01)
+        out = []
+        for i in range(ci - ny, ci + ny + 1):
+            for j in range(cj - nx, cj + nx + 1):
+                for v in self.grid.get((i, j), ()):
+                    if rail_only and not self.rail[v]:
+                        continue
+                    d = dist_km(lat, lon, self.lat[v], self.lon[v])
+                    if d <= r_km:
+                        out.append((d, v))
+        out.sort()
+        return [(v, d) for d, v in out]
+
+    def scan(self, seeds, t0, tmax):
+        """Connection Scan : arrivée la plus tôt à chaque nœud. seeds = {nœud: secondes d'accès}."""
+        n, end = self.n, t0 + tmax
+        arrive, ready, pred = [INF] * n, [INF] * n, [None] * n
+        fs, ft, fsec = self.foot_start, self.foot_to, self.foot_sec
+
+        def relax_foot(v):
+            a = arrive[v]
+            for k in range(fs[v], fs[v + 1]):
+                w, a2 = ft[k], a + fsec[k]
+                if a2 < arrive[w] and a2 <= end:
+                    arrive[w], ready[w], pred[w] = a2, a2 + FOOT_BUF, -v - 1
+
+        seed_sec = {}
+        for v, sec in seeds.items():
+            a = t0 + int(sec)
+            if a < arrive[v] and a <= end:
+                arrive[v], ready[v], pred[v] = a, a, None
+                seed_sec[v] = int(sec)
+        for v in list(seed_sec):
+            relax_foot(v)
+
+        dep, arr, frm, to, trip, flags = self.dep, self.arr, self.frm, self.to, self.trip, self.flags
+        board = {}
+        i, total = bisect.bisect_left(dep, t0), len(dep)
+        while i < total:
+            d = dep[i]
+            if d > end:
+                break
+            tp = trip[i]
+            if tp not in board:
+                if flags[i] & 1 and ready[frm[i]] <= d:
+                    board[tp] = i
+                else:
+                    i += 1
+                    continue
+            if flags[i] & 2:
+                a, v = arr[i], to[i]
+                if a < arrive[v] and a <= end:
+                    arrive[v], ready[v], pred[v] = a, a + XFER, i
+                    relax_foot(v)
+            i += 1
+        return ScanResult(self, arrive, pred, board, seed_sec)
+
+
+class ScanResult:
+    def __init__(self, tt, arrive, pred, board, seed_sec):
+        self.tt, self.arrive, self.pred, self.board, self.seed = tt, arrive, pred, board, seed_sec
+
+    def walk_only(self, v):
+        """Vrai si v est atteint uniquement à pied depuis le départ (sans prendre un seul véhicule)."""
+        for _ in range(25):
+            p = self.pred[v]
+            if p is None:
+                return True
+            if p >= 0:
+                return False
+            v = -p - 1
+        return False
+
+    def path(self, v):
+        """Trajet détaillé jusqu'au nœud v : liste de tronçons (marche / ligne)."""
+        tt, legs = self.tt, []
+        for _ in range(25):
+            p = self.pred[v]
+            if p is None:
+                legs.append({"type": "walk", "from": "Départ", "to": tt.names[v],
+                             "min": round(self.seed.get(v, 0) / 60, 1)})
+                break
+            if p >= 0:
+                tp = tt.trip[p]
+                b = self.board[tp]
+                u = tt.frm[b]
+                label, kind = tt.routes[tt.trip_route[tp]]
+                legs.append({"type": "ride", "kind": kind, "line": label, "dir": tt.heads[tt.trip_head[tp]],
+                             "from": tt.names[u], "to": tt.names[v],
+                             "dep": hhmm(tt.dep[b]), "arr": hhmm(tt.arr[p])})
+                v = u
+            else:
+                u = -p - 1
+                legs.append({"type": "walk", "from": tt.names[u], "to": tt.names[v],
+                             "min": round((self.arrive[v] - self.arrive[u]) / 60, 1)})
+                v = u
+        legs.reverse()
+        return legs
+
+
+DL = {"state": "idle", "done": 0, "total": 0, "error": None}
+
+
+def download_timetable():
+    """Télécharge horaires.bin depuis la release GitHub (fichier temporaire puis remplacement)."""
+    tmp = TT_PATH.with_name(TT_PATH.name + ".part")
+    DL.update(state="running", done=0, total=0, error=None)
     try:
-        r = valhalla("/isochrone", body)
-        geoms = [f["geometry"] for f in r.get("features", []) if f.get("geometry")]
-        if geoms:
-            return geoms
-    except Exception:  # noqa: BLE001
-        pass
-    return [circle_geom(a, b, minutes / 60 * cfg["speed"] / 1.3) for a, b in locs]
+        req = urllib.request.Request(RELEASE_URL, headers={"User-Agent": "carte-accessibilite"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            DL["total"] = int(r.headers.get("Content-Length") or 0)
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                DL["done"] += len(chunk)
+        if DL["total"] and DL["done"] != DL["total"]:
+            raise OSError("téléchargement incomplet")
+        os.replace(tmp, TT_PATH)
+        DL["state"] = "done"
+        print("horaires téléchargés :", TT_PATH)
+    except Exception as e:  # noqa: BLE001
+        DL.update(state="error", error=f"{type(e).__name__}: {e}")
+        print("téléchargement des horaires impossible :", DL["error"])
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
-# --- Calcul progressif -------------------------------------------------------
+def ensure_timetable():
+    """Lance le téléchargement en arrière-plan si le fichier manque ou a plus de MAX_AGE_DAYS jours."""
+    stale = (not TT_PATH.is_file()) or (time.time() - TT_PATH.stat().st_mtime > MAX_AGE_DAYS * 86400)
+    if stale and DL["state"] != "running":
+        DL["state"] = "running"
+        threading.Thread(target=download_timetable, daemon=True).start()
+
+
+_tt = {"obj": None, "mtime": None}
+_tt_lock = threading.Lock()
+
+
+def get_timetable():
+    with _tt_lock:
+        if not TT_PATH.is_file():
+            if DL["state"] == "running":
+                pct = f" ({100 * DL['done'] // DL['total']} %)" if DL["total"] else ""
+                raise RuntimeError(f"Téléchargement des horaires en cours{pct}. Réessayez dans un instant.")
+            if DL["state"] == "error":
+                raise RuntimeError(f"Téléchargement des horaires impossible : {DL['error']}. "
+                                   f"Placez horaires.bin à côté de server.py ({RELEASE_URL}).")
+            raise RuntimeError(f"Fichier d'horaires introuvable ({TT_PATH.name}). "
+                               "Créez-le avec gtfs_prep.py et placez-le à côté de server.py.")
+        m = TT_PATH.stat().st_mtime
+        if _tt["obj"] is None or _tt["mtime"] != m:
+            _tt["obj"], _tt["mtime"] = Timetable(TT_PATH), m
+        return _tt["obj"]
+
+
+# =============================================================================
+# Moteur
+# =============================================================================
+def qfloor(w):
+    """Arrondi vers le bas : pas de 5 min dès 10 min (regroupe les requêtes), minutes entières avant."""
+    return int(w // 5 * 5) if w >= 10 else int(w)
+
+
+def contour_map(tm, limit, cfg, edges):
+    """Contours {minutes: bande} de la zone à pied autour d'un point atteint à tm min, marche max `limit` min.
+    Un contour par bande de couleur franchie : la couleur d'un point est celle de (temps au point + marche)."""
+    span = cfg["max"] - cfg["min"]
+    b0 = min(3, max(0, int((tm - cfg["min"]) / span * 4)))
+    cmap = {}
+    for k in range(b0, 4):
+        w = edges[k] - tm
+        if w >= limit:
+            q = qfloor(limit)
+            if q >= 1:
+                cmap.setdefault(q, k)
+            break
+        q = qfloor(w)
+        if q >= 1:
+            cmap.setdefault(q, k)
+    return cmap
+
+
+def stops_in_zone(tt, lat, lon, full, lm, job):
+    """Arrêts dans la zone accessible depuis le point PRÉCIS en `full` min : {nœud: secondes de trajet}.
+    Les temps suivent les routes (matrice Valhalla) ; repli : distance à vol d'oiseau × détour."""
+    cfg = LASTMILE[lm]
+    spd = cfg["speed"]
+    cand = tt.nearby(lat, lon, full / 60 * spd)[:75]   # à vol d'oiseau : borne minimale du trajet
+    if not cand:
+        return {}
+    chunks = [cand[i:i + 25] for i in range(0, len(cand), 25)]
+
+    def one(chunk):
+        body = {"sources": [{"lat": lat, "lon": lon}], "costing": cfg["costing"],
+                "targets": [{"lat": tt.lat[v], "lon": tt.lon[v]} for v, _ in chunk]}
+        if cfg["costing"] == "pedestrian":
+            body["costing_options"] = {"pedestrian": {"walking_speed": spd}}
+        try:
+            row = valhalla("/sources_to_targets", body)["sources_to_targets"][0]
+            return [(chunk[c["to_index"]][0], c.get("time")) for c in row]
+        except Exception:  # noqa: BLE001
+            job["failed"] += 1
+            return [(v, d * DETOUR / spd * 3600) for v, d in chunk]
+
+    out = {}
+    with ThreadPoolExecutor(3) as ex:
+        for part in ex.map(one, chunks):
+            for v, sec in part:
+                if sec is not None and sec <= full * 60:
+                    out[v] = float(sec)
+    return out
+
+
 def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
-    cfg, plan, lmc = MODES[mode], PLAN[mode], LASTMILE[lm]
-
-    if date and time_:
-        naive = datetime.strptime(f"{date} {time_}", "%Y-%m-%d %H:%M")
-        t0 = naive.replace(tzinfo=TZ) if TZ else naive.astimezone()
+    """Étapes (affichées en direct, couleur = temps total) :
+       1/4 zone à pied depuis le point précis ;  2/4 trains depuis les arrêts de cette zone ;
+       3/4 bus (depuis la zone, puis depuis les arrêts desservis) ;  4/4 dernier kilomètre à pied avec le temps restant.
+       Le balayage des horaires (un seul passage) donne trains et bus ensemble : le trajet le plus court gagne."""
+    tt = get_timetable()
+    cfg, lmc = MODES[mode], LASTMILE[lm]
+    spd = lmc["speed"]
+    if time_:
+        hh, mm = (int(x) for x in time_.split(":")[:2])
+        t0 = hh * 3600 + mm * 60
     else:
-        t0 = now_local()
+        n = now_local()
+        t0 = n.hour * 3600 + n.minute * 60
+    full = lmc["cap"] if walk_limit <= 0 else min(walk_limit, lmc["cap"])
+    span = cfg["max"] - cfg["min"]
+    edges = [cfg["min"] + span * k / 4 for k in (1, 2, 3, 4)]
 
-    def band_of(t):
-        return min(3, max(0, int((t - cfg["min"]) / (cfg["max"] - cfg["min"]) * 4)))
+    def band_of(tm):
+        return min(3, max(0, int((tm - cfg["min"]) / span * 4)))
 
-    job["stage"] = "Recherche des arrêts proches…"
-    near = nearest_stations(lat, lon)
-    if not near:
-        raise RuntimeError("Aucun arrêt trouvé près de ce point.")
-    job["stage"] = "Recherche de la gare la plus proche…"
-    trains = find_train_stations(lat, lon, near)
-    origin_st = trains[0] if trains else near[0]
-    access = access_minutes(lat, lon, origin_st["lat"], origin_st["lon"], lm)
-    job["meta"] = {"min": cfg["min"], "max": cfg["max"], "origin_station": origin_st["name"],
-                   "access_min": round(access, 1), "t0": (t0.astimezone(TZ) if TZ else t0).strftime("%H:%M"),
-                   "speed": lmc["speed"], "lm": lm}
+    job["meta"] = {"min": cfg["min"], "max": cfg["max"], "origin_station": "—", "access_min": 0,
+                   "t0": hhmm(t0), "speed": spd, "lm": lm, "day": tt.day}
 
-    settled = {"origin": {"id": "origin", "name": "Départ", "lat": lat, "lon": lon, "t": 0.0,
-                          "mode": "walk", "parent": None, "leg": None}}
-    seeds = [(origin_st, access)]
-    train_seed_ids = [origin_st["id"]]
-    for s in trains[1:3]:   # autres gares proches (moins de 2,5 km)
-        d = haversine_km(lat, lon, s["lat"], s["lon"])
-        if d <= 2.5:
-            seeds.append((s, d * 1.3 / lmc["speed"] * 60))
-            train_seed_ids.append(s["id"])
-    for s in near:   # + arrêts de bus tout proches du départ
-        if all(s["id"] != x[0]["id"] for x in seeds) and not is_train(s) and len(seeds) < 6:
-            seeds.append((s, haversine_km(lat, lon, s["lat"], s["lon"]) * 1.3 / lmc["speed"] * 60))
-    for s, acc in seeds:
-        settled[s["id"]] = {"id": s["id"], "name": s["name"], "lat": s["lat"], "lon": s["lon"], "t": acc,
-                            "mode": "seed", "parent": "origin", "seed": True,
-                            "leg": {"type": "walk", "from": "Départ", "to": s["name"], "min": round(acc, 1)}}
-
-    emitted = {}
-    tasks = queue.PriorityQueue()   # zones à calculer, le vert d'abord ; traitées en parallèle de la recherche d'horaires
+    # file de calcul des zones (3 fils) : le vert passe toujours en premier
+    tasks = queue.PriorityQueue()
     seq = itertools.count()
 
     def worker():
@@ -359,14 +417,15 @@ def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
             try:
                 if payload is None:
                     return
-                locs, lim = payload
-                if band < ROUTED_BANDS:
-                    geoms = reach_group(locs, lim, lm)
-                else:   # zones lointaines : simples disques (rapide, moins précis)
-                    geoms = [circle_geom(a, b, lim / 60 * lmc["speed"] / 1.3) for a, b in locs]
-                job["items"].append({"k": "area", "band": band, "geoms": geoms})
-            except Exception:  # noqa: BLE001
-                pass
+                kind, locs, cmap = payload
+                if kind == "route":
+                    try:
+                        for b, geom in zones_routed(locs, cmap, lm):
+                            job["items"].append({"k": "area", "band": b, "geoms": [geom]})
+                        continue
+                    except Exception:  # noqa: BLE001
+                        job["failed"] += 1   # zones simplifiées en disques : signalé dans la page
+                job["items"].append({"k": "circles", "c": circles_for(locs, cmap, lm)})
             finally:
                 tasks.task_done()
 
@@ -374,96 +433,99 @@ def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
     for w in workers:
         w.start()
 
-    def emit(ids):
-        """Publie les arrêts (détail du trajet) et met leurs zones en file d'attente."""
-        stops = []
-        full = min(lmc["cap"], walk_limit) if walk_limit > 0 else None
-        for sid in ids:
-            s = settled[sid]
-            if not (cfg["min"] <= s["t"] <= cfg["max"]):
-                continue
-            if sid in emitted and emitted[sid] <= s["t"] + 0.5:
-                continue
-            left = cfg["max"] - s["t"]
-            limit = left if walk_limit <= 0 else min(left, walk_limit)
-            limit = min(limit, lmc["cap"])
-            if limit < 1:
-                continue
-            emitted[sid] = s["t"]
-            stops.append({"id": sid, "name": s["name"], "lat": s["lat"], "lon": s["lon"],
-                          "total": round(s["t"], 1), "limit_min": quantize(limit, full), "mode": s["mode"],
-                          "path": path_of(settled, sid), "band": band_of(s["t"])})
-        if not stops:
-            return
-        job["items"].append({"k": "stops", "stops": [{k: v for k, v in s.items() if k != "band"} for s in stops]})
-        groups = {}
-        for s in stops:
-            groups.setdefault((s["band"], s["limit_min"]), []).append(s)
-        for (b, lim), arr in groups.items():
-            for i in range(0, len(arr), GROUP_SIZE):
-                tasks.put((b, next(seq), ([(x["lat"], x["lon"]) for x in arr[i:i + GROUP_SIZE]], lim)))
+    def finish():
+        for _ in workers:
+            tasks.put((99, next(seq), None))
+        while tasks.unfinished_tasks > len(workers):
+            job["stage"] = f"4/4 Dernier kilomètre à pied… ({tasks.unfinished_tasks - len(workers)} zones restantes)"
+            time.sleep(0.5)
+        for w in workers:
+            w.join(timeout=60)
+        job["stage"] = "Terminé"
 
-    # 1) zone à pied autour du point de départ
-    job["stage"] = "Zone autour du départ…"
-    emit(["origin"])
-    # 2) gare de départ (temps d'accès déduit) et arrêts de bus tout proches
-    job["stage"] = "Gare de départ…"
-    emit([s["id"] for s, _ in seeds])
+    # 1/4 zone à pied depuis le point précis, selon les réglages
+    job["stage"] = "1/4 Zone à pied depuis le départ…"
+    if cfg["min"] == 0:
+        cmap0 = contour_map(0.0, min(full, cfg["max"]), cfg, edges)
+        if cmap0:
+            tasks.put((0, next(seq), ("route", [(lat, lon)], cmap0)))
+            job["items"].append({"k": "stops", "stops": [{
+                "id": "origin", "name": "Départ", "lat": lat, "lon": lon, "total": 0.0, "limit_min": max(cmap0),
+                "path": [], "phase": 1, "band": 0}]})
 
-    # 2b) trains : de la gare de départ, puis correspondances train -> train
-    frontier, done_ids = list(train_seed_ids), set()
-    for wave in range(plan["train_waves"]):
-        cands = sorted((settled[i] for i in frontier if i in settled and i not in done_ids),
-                       key=lambda s: s["t"])[:plan["train_cap"]]
-        if not cands:
-            break
-        done_ids.update(s["id"] for s in cands)
-        job["stage"] = "Trains depuis la gare de départ…" if wave == 0 else f"Trains, correspondance {wave}…"
-        with ThreadPoolExecutor(6) as ex:
-            res = list(ex.map(lambda s: (s, safe(reach_from, s, t0, "train", cfg["max"], 40) or {}), cands))
-        new = []
-        for s, out in res:
-            new += relax(settled, out, s["id"], "train")
-        frontier = list(dict.fromkeys(new))
-        emit(sorted((i for i, s in settled.items() if s["mode"] == "train"), key=lambda i: settled[i]["t"]))
+    # arrêts dans cette zone (temps de marche réels sur les routes)
+    seeds = stops_in_zone(tt, lat, lon, full, lm, job)
+    if not seeds:
+        job["notice"] = ("Aucun arrêt de transport dans la zone à pied : augmentez la durée maximale "
+                         "du dernier kilomètre pour inclure une gare ou un arrêt de bus.")
+        finish()
+        return
+    rails = [(sec, v) for v, sec in seeds.items() if tt.rail[v]]
+    first = min(rails)[1] if rails else min(seeds, key=seeds.get)
+    job["meta"].update(origin_station=tt.names[first], access_min=round(seeds[first] / 60, 1))
 
-    # 3) bus depuis les arrêts verts (dont la gare de départ), puis jaunes, orange, rouges
-    if plan["bus"]:
-        bus_done = set()
-        for b in range(4):
-            for _ in range(2 if b < 3 else 0):   # pas de bus depuis les arrêts rouges
-                cands = sorted((s for s in settled.values()
-                                if s["id"] != "origin" and s["id"] not in bus_done and s["t"] <= cfg["max"]
-                                and band_of(s["t"]) == b), key=lambda s: s["t"])[:plan["bus_cap"]]
-                if not cands:
+    # 2/4 et 3/4 : parcours possibles depuis ces arrêts avec le temps restant (un seul balayage)
+    job["stage"] = "2/4 Trains et 3/4 bus depuis les arrêts de la zone…"
+    res = tt.scan(seeds, t0, cfg["max"] * 60)
+
+    # arrêts atteints en véhicule, dans la plage du mode, du plus tôt au plus tard ; on écarte les arrêts dominés
+    reached = []
+    for v in range(tt.n):
+        a = res.arrive[v]
+        if a < INF:
+            tm = (a - t0) / 60
+            if cfg["min"] <= tm <= cfg["max"] and not res.walk_only(v):
+                reached.append((tm, v, tt.lat[v], tt.lon[v]))
+    reached.sort(key=lambda x: x[0])
+    kept, kgrid = [], {}
+    if cfg["min"] == 0:   # le point de départ lui-même domine les arrêts qui sont juste à côté
+        kgrid[(math.floor(lat / 0.004), math.floor(lon / 0.004))] = [(0.0, lat, lon)]
+    for tm, v, la, lo in reached:
+        ci, cj = math.floor(la / 0.004), math.floor(lo / 0.004)
+        dominated = False
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for ta, la2, lo2 in kgrid.get((ci + di, cj + dj), ()):
+                    d = dist_km(la, lo, la2, lo2)
+                    if d * 1000 <= DOM_RADIUS_M and ta + d * DETOUR / spd * 60 <= tm + 0.1:
+                        dominated = True
+                        break
+                if dominated:
                     break
-                bus_done.update(s["id"] for s in cands)
-                job["stage"] = f"Bus depuis les arrêts {BAND_NAMES[b]} ({len(cands)})…"
-                with ThreadPoolExecutor(6) as ex:
-                    res = list(ex.map(lambda s: (s, safe(reach_from, s, t0, "bus", cfg["max"], 40) or {}), cands))
-                for s, out in res:
-                    relax(settled, out, s["id"], "bus")
-            # correspondance bus -> train : arrêts atteints en bus qui sont des gares (nom sans virgule)
-            if b < 3:
-                stations = sorted((s for s in settled.values() if s["mode"] == "bus" and "," not in s["name"]
-                                   and s["id"] not in done_ids and s["t"] <= cfg["max"] and band_of(s["t"]) == b),
-                                  key=lambda s: s["t"])[:10]
-                if stations:
-                    done_ids.update(s["id"] for s in stations)
-                    job["stage"] = f"Trains depuis les gares atteintes en bus ({len(stations)})…"
-                    with ThreadPoolExecutor(6) as ex:
-                        res = list(ex.map(lambda s: (s, safe(reach_from, s, t0, "train", cfg["max"], 40) or {}),
-                                          stations))
-                    for s, out in res:
-                        relax(settled, out, s["id"], "train")
-            # 4) zones à pied autour des arrêts de cette bande (définitifs : seuls des arrêts plus rapides les atteignent)
-            job["stage"] = f"Zones autour des arrêts {BAND_NAMES[b]}…"
-            emit([i for i, s in settled.items() if band_of(s["t"]) == b])
-    job["stage"] = "Finalisation des zones…"
-    for _ in workers:
-        tasks.put((99, next(seq), None))
-    tasks.join()
-    job["stage"] = "Terminé"
+            if dominated:
+                break
+        if not dominated:
+            kept.append((tm, v, la, lo))
+            kgrid.setdefault((ci, cj), []).append((tm, la, lo))
+
+    info = []
+    for tm, v, la, lo in kept:
+        cmap = contour_map(tm, min(full, cfg["max"] - tm), cfg, edges)
+        if not cmap:
+            continue
+        legs = res.path(v)
+        kinds = {l["kind"] for l in legs if l["type"] == "ride"}
+        info.append({"phase": 2 if kinds <= {"train"} else 3, "tm": tm, "v": v, "lat": la, "lon": lo,
+                     "cmap": cmap, "legs": legs})
+
+    for phase, label in ((2, "2/4 Trains"), (3, "3/4 Bus")):
+        items = [{"id": str(x["v"]), "name": tt.names[x["v"]], "lat": x["lat"], "lon": x["lon"],
+                  "total": round(x["tm"], 1), "limit_min": max(x["cmap"]), "path": x["legs"],
+                  "phase": phase, "band": band_of(x["tm"])} for x in info if x["phase"] == phase]
+        job["stage"] = f"{label} : {len(items)} arrêts atteints"
+        if items:
+            job["items"].append({"k": "stops", "stops": items})
+
+    # 4/4 dernier kilomètre : zone à pied autour de chaque arrêt, avec le temps restant (vert d'abord)
+    job["stage"] = "4/4 Dernier kilomètre à pied…"
+    groups = {}
+    for x in info:
+        groups.setdefault((band_of(x["tm"]), tuple(sorted(x["cmap"].items()))), []).append((x["lat"], x["lon"]))
+    for (b0, key), locs in sorted(groups.items(), key=lambda g: g[0][0]):
+        kind = "route" if b0 < ROUTED_BANDS else "circles"
+        for i in range(0, len(locs), GROUP_SIZE):
+            tasks.put((b0, next(seq), (kind, locs[i:i + GROUP_SIZE], dict(key))))
+    finish()
 
 
 JOBS = {}
@@ -523,18 +585,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, page.read_bytes(), "text/html")
         elif u.path == "/api/start":
-            # Le calcul dure 1-2 min : lancé en arrière-plan, le navigateur interroge l'avancement.
             try:
+                get_timetable()   # erreur claire tout de suite si le fichier d'horaires manque
                 lm = q.get("lastmile", "walk")
-                if lm not in LASTMILE:
-                    lm = "walk"
+                lm = lm if lm in LASTMILE else "walk"
                 mode = q.get("mode", "regional")
-                if mode not in MODES:
-                    mode = "regional"
+                mode = mode if mode in MODES else "regional"
                 args = (float(q["lat"]), float(q["lon"]), mode, q.get("date"), q.get("time"),
                         lm, float(q.get("limit", 15)))
                 jid = uuid.uuid4().hex
-                job = {"state": "running", "stage": "Démarrage…", "items": [], "meta": None}
+                job = {"state": "running", "stage": "Démarrage…", "items": [], "meta": None, "failed": 0,
+                       "notice": None}
                 JOBS[jid] = job
                 threading.Thread(target=run_job, args=(job, args), daemon=True).start()
                 self._send(200, json.dumps({"id": jid}))
@@ -550,6 +611,7 @@ class Handler(BaseHTTPRequestHandler):
                 n = len(items)
                 self._send(200, json.dumps({"state": job["state"], "stage": job.get("stage"),
                                             "meta": job.get("meta"), "error": job.get("error"),
+                                            "failed": job.get("failed", 0), "notice": job.get("notice"),
                                             "items": items[since:n], "next": n}))
         else:
             self._send(404, "{}")
@@ -561,6 +623,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     print(f"Serveur sur http://localhost:{PORT}  (Ctrl+C pour arrêter)")
     print("index.html :", find_index() or f"INTROUVABLE (à placer dans {HERE})")
+    ensure_timetable()
+    print("horaires   :", TT_PATH if TT_PATH.is_file() else f"en cours de téléchargement depuis {RELEASE_URL}")
     try:
         webbrowser.open(f"http://localhost:{PORT}")
     except Exception:  # noqa: BLE001
