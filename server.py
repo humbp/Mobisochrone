@@ -61,7 +61,7 @@ LASTMILE = {
 DETOUR = 1.3            # distance réelle / distance à vol d'oiseau
 XFER = 120              # correspondance minimale après un trajet (s)
 FOOT_BUF = 60           # marge après une correspondance à pied (s)
-ROUTED_BANDS = 2        # bandes 0-1 (vert, jaune) : zones suivant les routes ; au-delà : disques
+ROUTED_BANDS = 6        # isochrones jusqu'à 30 min : zones suivant les routes ; au-delà : disques
 GROUP_SIZE = 15         # arrêts regroupés dans une même requête Valhalla
 DOM_RADIUS_M = 200      # un arrêt à moins de 200 m d'un arrêt atteint plus tôt est ignoré
 INF = 1 << 60
@@ -117,13 +117,17 @@ def zones_routed(locs, cmap, lm):
     """Surfaces atteignables depuis les points `locs`, un contour par durée de `cmap` ({minutes: bande})."""
     cfg = LASTMILE[lm]
     body = {"locations": [{"lat": a, "lon": b} for a, b in locs], "costing": cfg["costing"],
-            "contours": [{"time": w} for w in sorted(cmap)],
+            "contours": [],
             "polygons": True, "denoise": 0.7, "generalize": 300}
     if cfg["costing"] == "pedestrian":
         body["costing_options"] = {"pedestrian": {"walking_speed": cfg["speed"]}}
-    r = valhalla("/isochrone", body)
+    feats = []
+    ws = sorted(cmap)
+    for i in range(0, len(ws), 4):   # le serveur Valhalla public accepte au plus 4 contours par requête
+        body["contours"] = [{"time": w} for w in ws[i:i + 4]]
+        feats += valhalla("/isochrone", body).get("features", [])
     out = []
-    for f in r.get("features", []):
+    for f in feats:
         try:
             w = int(round(float((f.get("properties") or {})["contour"])))
         except (KeyError, TypeError, ValueError):
@@ -336,10 +340,10 @@ def qfloor(w):
 def contour_map(tm, limit, cfg, edges):
     """Contours {minutes: bande} de la zone à pied autour d'un point atteint à tm min, marche max `limit` min.
     Un contour par bande de couleur franchie : la couleur d'un point est celle de (temps au point + marche)."""
-    span = cfg["max"] - cfg["min"]
-    b0 = min(3, max(0, int((tm - cfg["min"]) / span * 4)))
+    n = len(edges)
+    b0 = next((k for k in range(n) if tm < edges[k]), n - 1)
     cmap = {}
-    for k in range(b0, 4):
+    for k in range(b0, n):
         w = edges[k] - tm
         if w >= limit:
             q = qfloor(limit)
@@ -383,13 +387,15 @@ def stops_in_zone(tt, lat, lon, full, lm, job):
     return out
 
 
-def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
+def compute(lat, lon, mode, date, time_, lm, walk_limit, job, custom=None):
     """Étapes (affichées en direct, couleur = temps total) :
        1/4 zone à pied depuis le point précis ;  2/4 trains depuis les arrêts de cette zone ;
        3/4 bus (depuis la zone, puis depuis les arrêts desservis) ;  4/4 dernier kilomètre à pied avec le temps restant.
        Le balayage des horaires (un seul passage) donne trains et bus ensemble : le trajet le plus court gagne."""
     tt = get_timetable()
-    cfg, lmc = MODES[mode], LASTMILE[lm]
+    cfg, lmc = dict(MODES[mode]), LASTMILE[lm]
+    if custom:   # domaines de couleur réglés à la main : minimum + 4 limites croissantes (min)
+        cfg["min"], cfg["max"] = custom[0], custom[-1]
     spd = lmc["speed"]
     if time_:
         hh, mm = (int(x) for x in time_.split(":")[:2])
@@ -399,12 +405,12 @@ def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
         t0 = n.hour * 3600 + n.minute * 60
     full = lmc["cap"] if walk_limit <= 0 else min(walk_limit, lmc["cap"])
     span = cfg["max"] - cfg["min"]
-    edges = [cfg["min"] + span * k / 4 for k in (1, 2, 3, 4)]
+    edges = list(custom[1:]) if custom else [cfg["min"] + span * k / 4 for k in (1, 2, 3, 4)]
 
     def band_of(tm):
-        return min(3, max(0, int((tm - cfg["min"]) / span * 4)))
+        return next((k for k in range(len(edges)) if tm < edges[k]), len(edges) - 1)
 
-    job["meta"] = {"min": cfg["min"], "max": cfg["max"], "origin_station": "—", "access_min": 0,
+    job["meta"] = {"min": cfg["min"], "max": cfg["max"], "edges": edges, "origin_station": "—", "access_min": 0,
                    "t0": hhmm(t0), "speed": spd, "lm": lm, "day": tt.day}
 
     # file de calcul des zones (3 fils) : le vert passe toujours en premier
@@ -531,9 +537,20 @@ def compute(lat, lon, mode, date, time_, lm, walk_limit, job):
 JOBS = {}
 
 
+def parse_custom(txt):
+    """'min,e1,e2,e3,e4' (minutes) -> [min,e1,e2,e3,e4] si valide (croissant, max 24 h), sinon None."""
+    try:
+        v = [float(x) for x in (txt or "").split(",")]
+    except ValueError:
+        return None
+    if len(v) < 2 or v[0] < 0 or any(b <= a for a, b in zip(v, v[1:])) or v[-1] > 1440:
+        return None
+    return v
+
+
 def run_job(job, args):
     try:
-        compute(*args, job=job)
+        compute(*args[:7], job=job, custom=args[7] if len(args) > 7 else None)
         job["state"] = "done"
     except Exception as e:  # noqa: BLE001
         import traceback
@@ -592,7 +609,7 @@ class Handler(BaseHTTPRequestHandler):
                 mode = q.get("mode", "regional")
                 mode = mode if mode in MODES else "regional"
                 args = (float(q["lat"]), float(q["lon"]), mode, q.get("date"), q.get("time"),
-                        lm, float(q.get("limit", 15)))
+                        lm, float(q.get("limit", 15)), parse_custom(q.get("edges")))
                 jid = uuid.uuid4().hex
                 job = {"state": "running", "stage": "Démarrage…", "items": [], "meta": None, "failed": 0,
                        "notice": None}

@@ -19,6 +19,26 @@
   .row input { flex: 1; min-width: 0; } .row button { width: auto; }
   .legend { display: flex; gap: 4px; margin-top: 8px; }
   .legend span { flex: 1; text-align: center; color: #000a; padding: 2px 0; font-size: 11px; }
+  .bar { position: relative; height: 40px; margin: 6px 0 0; padding: 0 12px; }
+  .bar .seg { position: absolute; left: 12px; right: 12px; top: 8px; height: 24px; display: flex;
+              border: 1px solid #1d2733; border-radius: 6px; overflow: hidden; }
+  .bar .seg i { display: block; height: 100%; }
+  .bar input[type=range] { position: absolute; left: 0; top: 0; width: 100%; height: 100%; margin: 0; padding: 0;
+                           background: transparent; -webkit-appearance: none; appearance: none; pointer-events: none; }
+  .bar input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 100%; border: 0; }
+  .bar input[type=range]::-moz-range-track { background: transparent; height: 100%; border: 0; }
+  .bar input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; width: 24px; height: 40px;
+      border-radius: 8px; border: 2px solid #1d2733; box-shadow: 0 1px 4px #0006; cursor: ew-resize;
+      background: #fff linear-gradient(90deg, transparent 7px, #1d2733 7px, #1d2733 9px, transparent 9px, transparent 13px, #1d2733 13px, #1d2733 15px, transparent 15px); }
+  .bar input[type=range]::-moz-range-thumb { pointer-events: auto; width: 20px; height: 36px; border-radius: 8px;
+      border: 2px solid #1d2733; box-shadow: 0 1px 4px #0006; cursor: ew-resize; background: #fff; }
+  .blabels { position: relative; height: 18px; font-size: 11px; font-weight: 700; }
+  .blabels span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .chips button { width: auto; flex: 1; padding: 4px 6px; margin: 0; border: 2px solid #1d2733; border-radius: 14px;
+                  background: #fff; font-weight: 600; font-size: 12px; }
+  .chips button.sel { background: #1d2733; color: #fff; }
+  #custom { display: none; font-size: 12px; color: #8a3b00; font-weight: 600; }
   #status { margin-top: 6px; font-size: 12px; color: #444; }
   #repick { margin-top: 6px; display: none; }
   .collapsed #body { display: none; }
@@ -40,14 +60,14 @@
     </label>
     <button id="locate" style="margin-top:4px">📍 Ma position actuelle</button>
     <div style="font-size:12px;color:#555;margin-top:2px">ou cliquez sur la carte.</div>
-    <label>Mode
-      <select id="mode">
-        <option value="regional">Régional (≤ 1h30)</option>
-        <option value="interregional">Interrégional (≤ 3h)</option>
-        <option value="national">National (≤ 6h)</option>
-        <option value="international">International (≥ 1h30)</option>
+    <label>Durée maximale du trajet
+      <select id="maxt">
+        <option value="30">30 min</option>
+        <option value="60">1 h</option>
+        <option value="90" selected>1 h 30</option>
       </select>
     </label>
+    <div id="lgd" style="margin-top:6px"></div>
     <label>Dernier kilomètre
       <select id="lastmile">
         <option value="walk">À pied (4 km/h)</option>
@@ -72,14 +92,15 @@
     </label>
     <button id="go">Calculer</button>
   </div>
-  <div class="legend" id="legend"></div>
-  <div id="status">Aucun départ choisi.</div>
+    <div id="status">Aucun départ choisi.</div>
   <button id="repick">🎯 Choisir un autre départ</button>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const COLORS = ["#2e9e44", "#f2d230", "#f08a1c", "#d62828"];
+// Isochrones (minutes) : dégradé continu du vert (proche) au rouge (loin)
+const ISO = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90];
+const COLORS = ISO.map(m => "hsl(" + Math.round(125 * (1 - Math.min(1, (m - 5) / 85))) + ",75%,45%)");
 const LM_ICON = { walk: "🚶", publibike: "🚲", mobility: "🚗" };
 const KIND_ICON = { train: "🚆", tram: "🚋", bus: "🚌", boat: "⛴", cable: "🚠" };
 
@@ -151,17 +172,20 @@ async function search() {
 $("search").onclick = search;
 $("q").addEventListener("keydown", e => { if (e.key === "Enter") search(); });
 
-function fmt(m) { return Math.floor(m / 60) + "h" + String(Math.round(m % 60)).padStart(2, "0"); }
 
-function legend(min, max) {
-  const el = $("legend"); el.innerHTML = "";
-  for (let i = 0; i < 4; i++) {
-    const a = min + (max - min) * i / 4, b = min + (max - min) * (i + 1) / 4;
-    const s = document.createElement("span");
-    s.style.background = COLORS[i]; s.textContent = fmt(a) + "–" + fmt(b);
-    el.appendChild(s);
-  }
+function fmt(m) { return m < 60 ? Math.round(m) + " min" : Math.floor(m / 60) + "h" + String(Math.round(m % 60)).padStart(2, "0"); }
+
+function isoEdges() { const mx = +$("maxt").value; return ISO.filter(e => e <= mx); }
+
+// Légende : dégradé vert -> rouge avec les isochrones
+function legend() {
+  const e = isoEdges(), el = $("lgd");
+  el.innerHTML = '<div style="display:flex;height:14px;border:1px solid #1d2733;border-radius:4px;overflow:hidden">' +
+    e.map((m, i) => '<i style="flex:1;background:' + COLORS[i] + '"></i>').join("") + "</div>" +
+    '<div style="display:flex;justify-content:space-between;font-size:10px;color:#444;margin-top:1px"><span>0</span>' +
+    [e[Math.floor(e.length / 2) - 1], e[e.length - 1]].map(m => "<span>" + fmt(m) + "</span>").join("") + "</div>";
 }
+$("maxt").onchange = legend;
 
 // Chaque zone est dessinée telle quelle (sans fusion) ; le vert est posé par-dessus le jaune, etc.,
 // donc le trajet le plus court gagne toujours.
@@ -173,8 +197,9 @@ function addArea(item) {
 }
 
 function bandOf(m) {
-  const t = (m - meta.min) / (meta.max - meta.min);
-  return Math.min(3, Math.max(0, Math.floor(t * 4)));
+  const e = meta.edges;
+  for (let k = 0; k < e.length - 1; k++) if (m < e[k]) return k;
+  return e.length - 1;
 }
 
 // Petit point coloré sur chaque arrêt atteint en véhicule (trains puis bus), avant le tracé du dernier kilomètre
@@ -191,7 +216,7 @@ function addCircles(item) {
 }
 
 function redraw() {
-  for (let b = 3; b >= 0; b--) groups[b].bringToFront();
+  for (let b = groups.length - 1; b >= 0; b--) groups[b].bringToFront();
 }
 
 // Détail du trajet vers l'endroit cliqué : arrêt d'où la marche est la plus courte au total
@@ -229,10 +254,14 @@ function showDetail(ll) {
   L.popup({ maxWidth: 280 }).setLatLng(ll).setContent(html).openOn(map);
 }
 
-$("go").onclick = async () => {
+let runId = 0;
+$("go").onclick = () => runCalc();
+async function runCalc() {
+  const my = ++runId;
   if (!origin) { $("status").textContent = "Choisissez d'abord un départ."; return; }
-  const p = new URLSearchParams({ lat: origin.lat, lon: origin.lng, mode: $("mode").value,
-                                  lastmile: $("lastmile").value, limit: $("limit").value });
+  const p = new URLSearchParams({ lat: origin.lat, lon: origin.lng, mode: "regional",
+                                  lastmile: $("lastmile").value, limit: $("limit").value,
+                                  edges: [0].concat(isoEdges()).join(",") });
   const w = $("when").value;
   if (w) { p.set("date", w.slice(0, 10)); p.set("time", w.slice(11, 16)); }
   $("status").textContent = "Démarrage…";
@@ -251,6 +280,7 @@ $("go").onclick = async () => {
     const bounds = [];
     while (!done) {
       await new Promise(res => setTimeout(res, 1200));
+      if (my !== runId) return;   // un calcul plus récent a pris la suite
       let j;
       try {
         j = await (await fetch("/api/status?id=" + sj.id + "&since=" + since)).json();
@@ -260,14 +290,14 @@ $("go").onclick = async () => {
         $("status").textContent = "Reconnexion au serveur…";
         continue;
       }
+      if (my !== runId) return;
       if (j.state === "error") throw new Error(j.error);
-      if (j.meta) { if (!meta) legend(j.meta.min, j.meta.max); meta = j.meta; }
+      if (j.meta) meta = j.meta;
       if (meta && j.items.length) {
         for (const it of j.items) {
           if (it.k === "stops") {
             for (const s of it.stops) {
               stops.push(s); bounds.push([s.lat, s.lon]);
-              if (s.phase >= 2) addDot(s);
             }
           }
           else if (it.k === "circles") { addCircles(it); areas++; }
@@ -292,10 +322,10 @@ $("go").onclick = async () => {
   } catch (e) {
     $("status").textContent = "Erreur : " + e.message;
   } finally {
-    $("go").disabled = false;
+    if (my === runId) $("go").disabled = false;
   }
-};
-legend(0, 90);
+}
+legend();
 </script>
 </body>
 </html>
