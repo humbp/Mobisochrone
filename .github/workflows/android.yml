@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [VERSION, main.py, server.py, index.html, buildozer.spec, .github/workflows/android.yml]
+    paths: [VERSION, extra_manifest_application_arguments.xml, main.py, server.py, index.html, buildozer.spec, .github/workflows/android.yml]
 
 permissions:
   contents: write
