@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [main.py, server.py, index.html, buildozer.spec, .github/workflows/android.yml]
+    paths: [VERSION, main.py, server.py, index.html, buildozer.spec, .github/workflows/android.yml]
 
 permissions:
   contents: write
@@ -42,6 +42,14 @@ jobs:
       - name: Installer buildozer
         run: pip install --upgrade buildozer "cython<3" virtualenv
 
+      - name: Numéro de version (VERSION + numéro du build)
+        run: |
+          FULL="$(cat VERSION).${GITHUB_RUN_NUMBER}"
+          echo "$FULL" > version.txt
+          sed -i "s/^version = .*/version = $FULL\nandroid.numeric_version = ${GITHUB_RUN_NUMBER}/" buildozer.spec
+          echo "FULL=$FULL" >> "$GITHUB_ENV"
+          echo "Version : $FULL"
+
       - name: Première passe (télécharge le SDK, échec attendu sur build-tools)
         run: buildozer -v android debug || true
 
@@ -74,16 +82,35 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Signer avec la clé permanente (si les secrets existent)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "Pas de clé permanente : APK signé avec la clé de test (désinstaller avant chaque mise à jour)."
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ks.p12"
+          APKSIGNER=$(ls "$HOME"/.buildozer/android/platform/android-sdk/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" sign --ks "$RUNNER_TEMP/ks.p12" --ks-type PKCS12 --ks-key-alias mobisochrone \
+            --ks-pass env:KS_PASS --key-pass env:KS_PASS bin/*.apk
+          "$APKSIGNER" verify --print-certs bin/*.apk | head -3
+          rm -f "$RUNNER_TEMP/ks.p12"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: Mobisochrone-apk
+          name: Mobisochrone-${{ env.FULL }}
           path: bin/*.apk
 
-      - name: Publier dans la release « apk » (lien stable)
+      - name: Publier les releases (version numérotée + « apk » = dernière)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cp bin/*.apk "Mobisochrone-$FULL.apk"
           cp bin/*.apk Mobisochrone.apk
+          gh release create "v$FULL" "Mobisochrone-$FULL.apk" --title "Mobisochrone $FULL" \
+            --notes "APK version $FULL."
           gh release delete apk --yes --cleanup-tag || true
-          gh release create apk Mobisochrone.apk --title "Mobisochrone APK" \
-            --notes "APK de test (signé debug). Installer en autorisant les sources inconnues."
+          gh release create apk Mobisochrone.apk --title "Mobisochrone APK (dernière version : $FULL)" \
+            --notes "Dernière version : $FULL. Les anciennes versions sont dans les releases v*."
