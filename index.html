@@ -100,19 +100,15 @@
 <script>
 // Isochrones (minutes) : dégradé continu du vert (proche) au rouge (loin)
 const ISO = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90];
-// Dégradé réglable : 4 couleurs placées à 4 durées (curseurs) ; entre deux, la couleur est interpolée
-const DEF_GRAD = { t: [5, 30, 60, 90], c: ["#2e9e44", "#f2d230", "#f08a1c", "#d62828"] };
+// Domaines de couleur réglables : 4 couleurs unies ; chaque curseur = limite haute de sa couleur (durée en min)
+const DEF_GRAD = { t: [20, 45, 70, 90], c: ["#2e9e44", "#f2d230", "#f08a1c", "#d62828"] };
 let grad = JSON.parse(JSON.stringify(DEF_GRAD));
-try { const g = JSON.parse(localStorage.getItem("grad") || "null");
+try { const g = JSON.parse(localStorage.getItem("grad2") || "null");
       if (g && g.t.length === 4 && g.c.length === 4) grad = g; } catch (e) {}
-const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
 function colorAt(m) {
   const { t, c } = grad;
-  if (m <= t[0]) return c[0];
-  if (m >= t[3]) return c[3];
-  let k = 0; while (m > t[k + 1]) k++;
-  const f = (m - t[k]) / (t[k + 1] - t[k]), a = hex2rgb(c[k]), b = hex2rgb(c[k + 1]);
-  return "rgb(" + a.map((x, i) => Math.round(x + (b[i] - x) * f)).join(",") + ")";
+  for (let k = 0; k < 3; k++) if (m <= t[k]) return c[k];
+  return c[3];
 }
 let COLORS = ISO.map(colorAt);
 const LM_ICON = { walk: "🚶", publibike: "🚲", mobility: "🚗" };
@@ -195,24 +191,25 @@ function isoEdges() { const mx = +$("maxt").value; return ISO.filter(e => e <= m
 function recolor() {
   COLORS = ISO.map(colorAt);
   groups.forEach((g, b) => g.setStyle({ fillColor: COLORS[b] }));
-  try { localStorage.setItem("grad", JSON.stringify(grad)); } catch (e) {}
+  try { localStorage.setItem("grad2", JSON.stringify(grad)); } catch (e) {}
 }
 const GMAX = ISO[ISO.length - 1], GSTEP = 5;
 function gradCss() {
-  return "linear-gradient(90deg," + grad.c.map((c, i) => c + " " + (grad.t[i] / GMAX * 100) + "%").join(",") + ")";
+  const p = grad.t.map(v => v / GMAX * 100);
+  return "linear-gradient(90deg," + grad.c.map((c, i) => c + " " + (i ? p[i - 1] : 0) + "%," + c + " " + p[i] + "%").join(",") + ")";
 }
 function legend() {
   const el = $("lgd");
   const pos = v => "calc(12px + (100% - 24px) * " + (v / GMAX) + ")";
   el.innerHTML = '<div class="bar" id="gbar"><div class="seg" id="gseg" style="background:' + gradCss() + '"></div></div>' +
     '<div class="blabels" id="glabs"></div><div id="gcols" style="display:flex;gap:4px"></div>' +
-    '<button id="gres" style="margin-top:4px">Réinitialiser le dégradé</button>';
+    '<button id="gres" style="margin-top:4px">Réinitialiser les couleurs</button>';
   const bar = $("gbar"), labs = $("glabs"), cols = $("gcols");
   grad.t.forEach((v, i) => {
     const lab = document.createElement("span"); lab.textContent = fmt(v); lab.style.left = pos(v); labs.appendChild(lab);
     const inp = document.createElement("input");
     inp.type = "range"; inp.min = 0; inp.max = GMAX; inp.step = GSTEP; inp.value = v;
-    inp.setAttribute("aria-label", "Position de la couleur " + (i + 1));
+    inp.setAttribute("aria-label", "Limite haute de la couleur " + (i + 1));
     inp.oninput = () => {
       const mn = i ? grad.t[i - 1] + GSTEP : 0, mx = i < 3 ? grad.t[i + 1] - GSTEP : GMAX;
       const n = Math.min(Math.max(Number(inp.value), mn), mx);
