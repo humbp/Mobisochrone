@@ -3,7 +3,7 @@ title = Mobisochrone
 package.name = mobisochrone
 package.domain = ch.humbp
 source.dir = .
-source.include_exts = py,html
+source.include_exts = py,html,txt
 source.exclude_dirs = .github,.git,humbp,bin,__pycache__
 version = 0.1
 requirements = python3,kivy==2.3.0,certifi,openssl,pyjnius,android
