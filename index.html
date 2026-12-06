@@ -100,7 +100,21 @@
 <script>
 // Isochrones (minutes) : dégradé continu du vert (proche) au rouge (loin)
 const ISO = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90];
-const COLORS = ISO.map(m => "hsl(" + Math.round(125 * (1 - Math.min(1, (m - 5) / 85))) + ",75%,45%)");
+// Dégradé réglable : 4 couleurs placées à 4 durées (curseurs) ; entre deux, la couleur est interpolée
+const DEF_GRAD = { t: [5, 30, 60, 90], c: ["#2e9e44", "#f2d230", "#f08a1c", "#d62828"] };
+let grad = JSON.parse(JSON.stringify(DEF_GRAD));
+try { const g = JSON.parse(localStorage.getItem("grad") || "null");
+      if (g && g.t.length === 4 && g.c.length === 4) grad = g; } catch (e) {}
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+function colorAt(m) {
+  const { t, c } = grad;
+  if (m <= t[0]) return c[0];
+  if (m >= t[3]) return c[3];
+  let k = 0; while (m > t[k + 1]) k++;
+  const f = (m - t[k]) / (t[k + 1] - t[k]), a = hex2rgb(c[k]), b = hex2rgb(c[k + 1]);
+  return "rgb(" + a.map((x, i) => Math.round(x + (b[i] - x) * f)).join(",") + ")";
+}
+let COLORS = ISO.map(colorAt);
 const LM_ICON = { walk: "🚶", publibike: "🚲", mobility: "🚗" };
 const KIND_ICON = { train: "🚆", tram: "🚋", bus: "🚌", boat: "⛴", cable: "🚠" };
 
@@ -177,15 +191,44 @@ function fmt(m) { return m < 60 ? Math.round(m) + " min" : Math.floor(m / 60) + 
 
 function isoEdges() { const mx = +$("maxt").value; return ISO.filter(e => e <= mx); }
 
-// Légende : dégradé vert -> rouge avec les isochrones
-function legend() {
-  const e = isoEdges(), el = $("lgd");
-  el.innerHTML = '<div style="display:flex;height:14px;border:1px solid #1d2733;border-radius:4px;overflow:hidden">' +
-    e.map((m, i) => '<i style="flex:1;background:' + COLORS[i] + '"></i>').join("") + "</div>" +
-    '<div style="display:flex;justify-content:space-between;font-size:10px;color:#444;margin-top:1px"><span>0</span>' +
-    [e[Math.floor(e.length / 2) - 1], e[e.length - 1]].map(m => "<span>" + fmt(m) + "</span>").join("") + "</div>";
+// Réglage manuel du dégradé : 4 curseurs (durées) + 4 sélecteurs de couleur ; s'applique tout de suite à la carte
+function recolor() {
+  COLORS = ISO.map(colorAt);
+  groups.forEach((g, b) => g.setStyle({ fillColor: COLORS[b] }));
+  try { localStorage.setItem("grad", JSON.stringify(grad)); } catch (e) {}
 }
-$("maxt").onchange = legend;
+const GMAX = ISO[ISO.length - 1], GSTEP = 5;
+function gradCss() {
+  return "linear-gradient(90deg," + grad.c.map((c, i) => c + " " + (grad.t[i] / GMAX * 100) + "%").join(",") + ")";
+}
+function legend() {
+  const el = $("lgd");
+  const pos = v => "calc(12px + (100% - 24px) * " + (v / GMAX) + ")";
+  el.innerHTML = '<div class="bar" id="gbar"><div class="seg" id="gseg" style="background:' + gradCss() + '"></div></div>' +
+    '<div class="blabels" id="glabs"></div><div id="gcols" style="display:flex;gap:4px"></div>' +
+    '<button id="gres" style="margin-top:4px">Réinitialiser le dégradé</button>';
+  const bar = $("gbar"), labs = $("glabs"), cols = $("gcols");
+  grad.t.forEach((v, i) => {
+    const lab = document.createElement("span"); lab.textContent = fmt(v); lab.style.left = pos(v); labs.appendChild(lab);
+    const inp = document.createElement("input");
+    inp.type = "range"; inp.min = 0; inp.max = GMAX; inp.step = GSTEP; inp.value = v;
+    inp.setAttribute("aria-label", "Position de la couleur " + (i + 1));
+    inp.oninput = () => {
+      const mn = i ? grad.t[i - 1] + GSTEP : 0, mx = i < 3 ? grad.t[i + 1] - GSTEP : GMAX;
+      const n = Math.min(Math.max(Number(inp.value), mn), mx);
+      inp.value = n; grad.t[i] = n; lab.textContent = fmt(n); lab.style.left = pos(n);
+      $("gseg").style.background = gradCss(); recolor();
+    };
+    bar.appendChild(inp);
+    const col = document.createElement("input");
+    col.type = "color"; col.value = grad.c[i]; col.style.cssText = "flex:1;height:34px;padding:0;margin:0";
+    col.setAttribute("aria-label", "Couleur " + (i + 1));
+    col.oninput = () => { grad.c[i] = col.value; $("gseg").style.background = gradCss(); recolor(); };
+    cols.appendChild(col);
+  });
+  $("gres").onclick = () => { grad = JSON.parse(JSON.stringify(DEF_GRAD)); legend(); recolor(); };
+}
+
 
 // Chaque zone est dessinée telle quelle (sans fusion) ; le vert est posé par-dessus le jaune, etc.,
 // donc le trajet le plus court gagne toujours.

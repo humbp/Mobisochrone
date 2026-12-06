@@ -67,6 +67,30 @@ DOM_RADIUS_M = 200      # un arrêt à moins de 200 m d'un arrêt atteint plus t
 INF = 1 << 60
 
 
+
+_SSL = {"ctx": None}
+
+
+def ssl_ctx():
+    """Contexte HTTPS : certificats certifi si disponibles, sinon ceux du système (utile sur Android)."""
+    if _SSL["ctx"] is None:
+        import ssl
+        ctx = None
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:  # noqa: BLE001
+            ctx = ssl.create_default_context()
+        for d in ("/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts"):
+            if os.path.isdir(d):
+                try:
+                    ctx.load_verify_locations(capath=d)
+                except Exception:  # noqa: BLE001
+                    pass
+        _SSL["ctx"] = ctx
+    return _SSL["ctx"]
+
+
 def now_local():
     return datetime.now(TZ) if TZ else datetime.now()
 
@@ -96,7 +120,7 @@ def valhalla(path, body):
     req = urllib.request.Request(
         VALHALLA + path, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "carte-accessibilite-proto"})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=15, context=ssl_ctx()) as r:
         data = json.load(r)
     _cache[key] = (time.time(), data)
     return data
@@ -278,7 +302,7 @@ def download_timetable():
     DL.update(state="running", done=0, total=0, error=None)
     try:
         req = urllib.request.Request(RELEASE_URL, headers={"User-Agent": "carte-accessibilite"})
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        with urllib.request.urlopen(req, timeout=60, context=ssl_ctx()) as r, open(tmp, "wb") as f:
             DL["total"] = int(r.headers.get("Content-Length") or 0)
             while True:
                 chunk = r.read(1 << 20)
