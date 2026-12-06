@@ -65,6 +65,12 @@
         <option value="30">30 min</option>
         <option value="60">1 h</option>
         <option value="90" selected>1 h 30</option>
+        <option value="120">2 h</option>
+        <option value="180">3 h</option>
+        <option value="240">4 h</option>
+        <option value="360">6 h</option>
+        <option value="480">8 h</option>
+        <option value="600">10 h</option>
       </select>
     </label>
     <div id="lgd" style="margin-top:6px"></div>
@@ -93,13 +99,14 @@
     <button id="go">Calculer</button>
   </div>
     <div id="status">Aucun départ choisi.</div>
+  <div id="ver" style="margin-top:4px;font-size:11px;color:#777"></div>
   <button id="repick">🎯 Choisir un autre départ</button>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 // Isochrones (minutes) : dégradé continu du vert (proche) au rouge (loin)
-const ISO = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90];
+const ISO = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90, 120, 150, 180, 240, 300, 360, 420, 480, 540, 600];
 // Domaines de couleur réglables : 4 couleurs unies ; chaque curseur = limite haute de sa couleur (durée en min)
 const DEF_GRAD = { t: [20, 45, 70, 90], c: ["#2e9e44", "#f2d230", "#f08a1c", "#d62828"] };
 let grad = JSON.parse(JSON.stringify(DEF_GRAD));
@@ -193,14 +200,26 @@ function recolor() {
   groups.forEach((g, b) => g.setStyle({ fillColor: COLORS[b] }));
   try { localStorage.setItem("grad2", JSON.stringify(grad)); } catch (e) {}
 }
-const GMAX = ISO[ISO.length - 1], GSTEP = 5;
+const gmax = () => +$("maxt").value;                       // échelle du réglage = durée maximale choisie
+const gstep = () => { const m = gmax(); return m <= 120 ? 5 : m <= 240 ? 10 : m <= 420 ? 15 : 30; };
 function gradCss() {
-  const p = grad.t.map(v => v / GMAX * 100);
+  const p = grad.t.map(v => v / gmax() * 100);
   return "linear-gradient(90deg," + grad.c.map((c, i) => c + " " + (i ? p[i - 1] : 0) + "%," + c + " " + p[i] + "%").join(",") + ")";
 }
+// Ajuste les 4 limites à la durée maximale choisie (proportionnellement, en respectant le pas)
+function fitGrad(reset) {
+  const mx = gmax(), st = gstep();
+  const src = reset ? [0.22, 0.5, 0.78, 1] : grad.t.map(v => v / grad.t[3]);
+  const t = src.map(f => Math.max(st, Math.round(f * mx / st) * st));
+  t[3] = mx;
+  for (let i = 2; i >= 0; i--) if (t[i] > t[i + 1] - st) t[i] = t[i + 1] - st;
+  for (let i = 0; i < 3; i++) if (t[i] < st * (i + 1)) t[i] = st * (i + 1);
+  grad.t = t;
+}
 function legend() {
+  fitGrad(false);
   const el = $("lgd");
-  const pos = v => "calc(12px + (100% - 24px) * " + (v / GMAX) + ")";
+  const pos = v => "calc(12px + (100% - 24px) * " + (v / gmax()) + ")";
   el.innerHTML = '<div class="bar" id="gbar"><div class="seg" id="gseg" style="background:' + gradCss() + '"></div></div>' +
     '<div class="blabels" id="glabs"></div><div id="gcols" style="display:flex;gap:4px"></div>' +
     '<button id="gres" style="margin-top:4px">Réinitialiser les couleurs</button>';
@@ -208,10 +227,10 @@ function legend() {
   grad.t.forEach((v, i) => {
     const lab = document.createElement("span"); lab.textContent = fmt(v); lab.style.left = pos(v); labs.appendChild(lab);
     const inp = document.createElement("input");
-    inp.type = "range"; inp.min = 0; inp.max = GMAX; inp.step = GSTEP; inp.value = v;
+    inp.type = "range"; inp.min = 0; inp.max = gmax(); inp.step = gstep(); inp.value = v;
     inp.setAttribute("aria-label", "Limite haute de la couleur " + (i + 1));
     inp.oninput = () => {
-      const mn = i ? grad.t[i - 1] + GSTEP : 0, mx = i < 3 ? grad.t[i + 1] - GSTEP : GMAX;
+      const mn = i ? grad.t[i - 1] + gstep() : 0, mx = i < 3 ? grad.t[i + 1] - gstep() : gmax();
       const n = Math.min(Math.max(Number(inp.value), mn), mx);
       inp.value = n; grad.t[i] = n; lab.textContent = fmt(n); lab.style.left = pos(n);
       $("gseg").style.background = gradCss(); recolor();
@@ -223,8 +242,9 @@ function legend() {
     col.oninput = () => { grad.c[i] = col.value; $("gseg").style.background = gradCss(); recolor(); };
     cols.appendChild(col);
   });
-  $("gres").onclick = () => { grad = JSON.parse(JSON.stringify(DEF_GRAD)); legend(); recolor(); };
+  $("gres").onclick = () => { grad = JSON.parse(JSON.stringify(DEF_GRAD)); fitGrad(true); legend(); recolor(); };
 }
+$("maxt").onchange = () => { legend(); recolor(); };
 
 
 // Chaque zone est dessinée telle quelle (sans fusion) ; le vert est posé par-dessus le jaune, etc.,
@@ -365,7 +385,8 @@ async function runCalc() {
     if (my === runId) $("go").disabled = false;
   }
 }
-legend();
+legend(); recolor();
+fetch("/api/version").then(r => r.json()).then(j => { $("ver").textContent = "Version " + j.version; }).catch(() => {});
 </script>
 </body>
 </html>

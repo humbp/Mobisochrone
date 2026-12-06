@@ -625,6 +625,12 @@ class Handler(BaseHTTPRequestHandler):
                                 f"(dossier cherché : {HERE}).", "text/plain")
             else:
                 self._send(200, page.read_bytes(), "text/html")
+        elif u.path == "/api/version":
+            try:
+                v = (HERE / "version.txt").read_text().strip()
+            except Exception:  # noqa: BLE001
+                v = "dev"
+            self._send(200, json.dumps({"version": v}))
         elif u.path == "/api/start":
             try:
                 get_timetable()   # erreur claire tout de suite si le fichier d'horaires manque
