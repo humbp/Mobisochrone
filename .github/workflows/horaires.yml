@@ -87,6 +87,119 @@ jobs:
           [ "$ok" = 1 ] || { echo "Aucun GTFS valable pour le $day"; exit 1; }
           ls -lh horaires.bin
 
+      - name: Vérifier sur les vraies données
+        run: |
+          python3 - <<'PY'
+          import math, os, sys, time
+          sys.path.insert(0, ".")
+          import server as S
+
+          MIN_NODES = int(os.environ.get("VERIF_MIN_NODES", 20000))
+          MIN_CONN = int(os.environ.get("VERIF_MIN_CONN", 1000000))
+          MIN_REACH = int(os.environ.get("VERIF_MIN_REACH", 800))
+          MIN_STOPS = int(os.environ.get("VERIF_MIN_STOPS", 100))
+          out, bad, warn = [], [], []
+
+          def say(s=""):
+              print(s)
+              out.append(s)
+
+          t = time.time()
+          tt = S.get_timetable()
+          say(f"## Contrôle des horaires du {tt.day}")
+          say(f"- fichier : {os.path.getsize('horaires.bin') / 1e6:.0f} Mo, chargé en {time.time() - t:.1f} s")
+          say(f"- {tt.n} arrêts, {len(tt.dep)} connexions, {len(tt.foot_to)} correspondances à pied, "
+              f"{sum(tt.rail)} arrêts ferroviaires")
+          if tt.n < MIN_NODES or len(tt.dep) < MIN_CONN:
+              bad.append("trop peu d'arrêts ou de connexions : le flux GTFS est incomplet ou le jour est mal choisi")
+
+          ix = {}
+          for i, n in enumerate(tt.names):
+              ix.setdefault(n, i)
+
+          def find(*cands):
+              for c in cands:
+                  if c in ix:
+                      return ix[c]
+              for c in cands:
+                  for n, i in ix.items():
+                      if c.lower() in n.lower():
+                          return i
+              return None
+
+          def route(r, v):
+              return " → ".join((l.get("line") or "à pied") + (f" ({l['from']}→{l['to']})" if l["type"] == "ride" else "")
+                                for l in r.path(v))
+
+          def probe(label, seed_name, targets, tmax, hard=()):
+              v0 = find(seed_name)
+              if v0 is None:
+                  bad.append(f"arrêt de départ introuvable : {seed_name}")
+                  return None
+              t = time.time()
+              r = tt.scan({v0: 0}, 8 * 3600, tmax * 60)
+              dt = time.time() - t
+              n = sum(1 for a in r.arrive if a < S.INF)
+              say(f"### {label} : {tt.names[v0]}, 08:00, {tmax} min")
+              say(f"- {n} arrêts atteints, balayage en {dt:.2f} s")
+              for name in targets:
+                  v = find(name)
+                  if v is None:
+                      warn.append(f"arrêt introuvable : {name}")
+                      say(f"- {name} : introuvable dans les données")
+                  elif r.arrive[v] >= S.INF:
+                      (bad if name in hard else warn).append(f"{tt.names[v]} non atteint depuis {tt.names[v0]}")
+                      say(f"- {tt.names[v]} : NON ATTEINT")
+                  else:
+                      say(f"- {tt.names[v]} : {(r.arrive[v] - 8 * 3600) / 60:.0f} min, {route(r, v)}")
+              return r, n, v0
+
+          res = probe("Depuis Berne", "Bern", ["Biel/Bienne", "Belp", "Solothurn", "Thun", "Fribourg"], 90,
+                      hard=("Biel/Bienne",))
+          if res:
+              r, n, v0 = res
+              if n < MIN_REACH:
+                  bad.append(f"seulement {n} arrêts atteints depuis Berne en 90 min")
+              vb = find("Biel/Bienne")
+              if vb is not None and r.arrive[vb] < S.INF:
+                  m = (r.arrive[vb] - 8 * 3600) / 60
+                  if not 15 <= m <= 60:
+                      bad.append(f"Berne → Bienne en {m:.0f} min : valeur peu plausible")
+          res = probe("Depuis Bienne", "Biel/Bienne", ["Studen BE", "Lyss", "Solothurn", "Neuchâtel"], 90)
+          if res:
+              r, n, v0 = res
+              vs = find("Studen BE", "Studen")
+              if vs is not None:
+                  near = sum(1 for v in range(tt.n) if r.arrive[v] < S.INF and (r.arrive[v] - 8 * 3600) <= 45 * 60
+                             and S.dist_km(tt.lat[vs], tt.lon[vs], tt.lat[v], tt.lon[v]) <= 5)
+                  say(f"- arrêts atteints en moins de 45 min à moins de 5 km de Studen : {near}")
+                  if near < 3:
+                      warn.append("peu d'arrêts atteints autour de Studen")
+          res = probe("National depuis Berne", "Bern", ["Zürich HB", "Lausanne", "Lugano"], 360)
+
+          # moteur complet (zones en disques : on ne sollicite pas le service de routes)
+          S.valhalla = lambda p, b: (_ for _ in ()).throw(OSError("test sans service de routes"))
+          vb = find("Biel/Bienne")
+          if vb is not None:
+              job = {"state": "running", "items": [], "meta": None, "failed": 0}
+              t = time.time()
+              S.compute(tt.lat[vb], tt.lon[vb], "regional", None, "08:00", "walk", 15, job)
+              stops = sum(len(i["stops"]) for i in job["items"] if i["k"] == "stops")
+              say("### Moteur complet, régional depuis Bienne")
+              say(f"- {time.time() - t:.1f} s, {stops} arrêts retenus après élagage, {len(job['items'])} éléments")
+              if stops < MIN_STOPS:
+                  bad.append(f"seulement {stops} arrêts retenus autour de Bienne")
+
+          for w in warn:
+              say(f"- ⚠ {w}")
+          for b in bad:
+              say(f"- ❌ {b}")
+          say("**Résultat : " + ("ÉCHEC" if bad else "OK") + "**")
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8").write("\n".join(out) + "\n")
+          sys.exit(1 if bad else 0)
+          PY
+
       - name: Publier dans la release « horaires »
         env:
           GH_TOKEN: ${{ github.token }}
