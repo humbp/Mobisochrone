@@ -44,7 +44,7 @@ jobs:
 
       - name: Numéro de version (VERSION + numéro du build)
         run: |
-          FULL="$(cat VERSION).${GITHUB_RUN_NUMBER}"
+          FULL="$(cat VERSION 2>/dev/null || echo 0.1).${GITHUB_RUN_NUMBER}"
           echo "$FULL" > version.txt
           sed -i "s/^version = .*/version = $FULL\nandroid.numeric_version = ${GITHUB_RUN_NUMBER}/" buildozer.spec
           echo "FULL=$FULL" >> "$GITHUB_ENV"
