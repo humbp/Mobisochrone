@@ -1,0 +1,34 @@
+name: Importer le zip
+
+# Dépose mobisochrone.zip à la racine du dépôt : ce workflow l'extrait, remplace les fichiers,
+# SUPPRIME le zip, enregistre le tout, puis lance « Android APK ».
+on:
+  push:
+    branches: [main]
+    paths: [mobisochrone.zip]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  importer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extraire, supprimer le zip, enregistrer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f mobisochrone.zip ]; then echo "Pas de mobisochrone.zip : rien à faire."; exit 0; fi
+          unzip -o mobisochrone.zip -x 'workflows/*' 'LISEZMOI.txt' -d .
+          git rm -q mobisochrone.zip
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -m "Import de mobisochrone.zip (version $(cat VERSION 2>/dev/null || echo ?))"
+          git push
+          echo "Fichiers de workflow (.github/workflows) : à copier à la main depuis le dossier workflows du zip si changés."
+          gh workflow run android.yml
